@@ -12,6 +12,7 @@
 mod handler;
 pub mod handy_keys;
 mod tauri_impl;
+mod wayland_manager;
 
 use log::{error, info, warn};
 use serde::Serialize;
@@ -52,6 +53,14 @@ pub fn init_shortcuts(app: &AppHandle) {
 
                 tauri_impl::init_shortcuts(app);
             }
+        }
+    }
+
+    // On Wayland, register the native shortcut that triggers via D-Bus
+    #[cfg(target_os = "linux")]
+    if crate::utils::is_wayland() {
+        if let Err(e) = wayland_manager::WaylandShortcutManager::register_main_shortcut(app) {
+            warn!("Failed to register Wayland native shortcut: {}", e);
         }
     }
 }

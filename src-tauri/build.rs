@@ -13,6 +13,7 @@ fn main() {
     // (Windows resolves DLLs from the exe directory, so it needs no rpath;
     // macOS links transcribe-cpp statically via the `metal` feature.)
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        compile_linux_fast_paste();
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
     }
 
@@ -469,4 +470,55 @@ fn build_apple_intelligence_bridge() {
     }
 
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+}
+
+fn compile_linux_fast_paste() {
+    use std::process::Command;
+    use std::path::PathBuf;
+
+    println!("cargo:warning=Compiling native linux-fast-paste helper");
+
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let src_path = PathBuf::from(manifest_dir).join("native/linux-fast-paste.c");
+    let dest_dir = PathBuf::from(manifest_dir).join("resources/bin");
+    std::fs::create_dir_all(&dest_dir).expect("create resources/bin staging dir");
+    let dest_path = dest_dir.join("linux-fast-paste");
+
+    // Get GIO flags via pkg-config
+    let gio_cflags = Command::new("pkg-config")
+        .args(["--cflags", "gio-2.0"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let gio_libs = Command::new("pkg-config")
+        .args(["--libs", "gio-2.0"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let status = Command::new("gcc")
+        .args([
+            "-O2",
+            "-Wall",
+            src_path.to_str().unwrap(),
+            "-o",
+            dest_path.to_str().unwrap(),
+            "-lX11",
+            "-lXtst",
+        ])
+        .args(gio_cflags.split_whitespace().collect::<Vec<_>>().into_iter().map(|s| s.to_string()).collect::<Vec<_>>().as_slice())
+        .args(gio_libs.split_whitespace().collect::<Vec<_>>().into_iter().map(|s| s.to_string()).collect::<Vec<_>>().as_slice())
+        .status()
+        .expect("Failed to execute gcc for linux-fast-paste");
+
+    if !status.success() {
+        panic!("Failed to compile linux-fast-paste.c");
+    }
+
+    // Make sure it's executable
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dest_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }

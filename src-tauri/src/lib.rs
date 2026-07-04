@@ -20,6 +20,7 @@ mod transcription_coordinator;
 mod tray;
 mod tray_i18n;
 mod utils;
+mod wayland_service;
 
 pub use cli::CliArgs;
 #[cfg(debug_assertions)]
@@ -201,6 +202,21 @@ fn initialize_core_logic(app_handle: &AppHandle) {
             let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        // Initialize Wayland D-Bus service for compositor-level shortcuts
+        if crate::utils::is_wayland() {
+            let app_handle_for_service = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let service = crate::wayland_service::HandyDbusService::new(app_handle_for_service);
+                if let Err(e) = service.run().await {
+                    log::error!("Wayland D-Bus service failed: {}", e);
+                }
+            });
+        }
+    }
+
     // Get the current theme to set the appropriate initial icon
     let initial_theme = tray::get_current_theme(app_handle);
 

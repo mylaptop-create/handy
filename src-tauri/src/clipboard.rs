@@ -10,7 +10,43 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[cfg(target_os = "linux")]
-use crate::utils::{is_kde_wayland, is_wayland};
+fn get_native_paste_binary(app_handle: &AppHandle) -> Option<std::path::PathBuf> {
+    app_handle.path_resolver().resolve_resource("bin/linux-fast-paste")
+}
+
+#[cfg(target_os = "linux")]
+fn write_clipboard_primary(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Try wl-copy --primary
+    if is_wayland() {
+        if Command::new("which").arg("wl-copy").output().map(|o| o.status.success()).unwrap_or(false) {
+            if Command::new("wl-copy").args(["--primary", "--", text]).status().map(|s| s.success()).unwrap_or(false) {
+                return Ok(());
+            }
+        }
+    }
+
+    // Fallback to xclip
+    if Command::new("which").arg("xclip").output().map(|o| o.status.success()).unwrap_or(false) {
+        let mut child = Command::new("xclip")
+            .args(["-selection", "primary", "-i"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn xclip: {}", e))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).map_err(|e| format!("Failed to write to xclip stdin: {}", e))?;
+        }
+
+        if child.wait().map(|s| s.success()).unwrap_or(false) {
+            return Ok(());
+        }
+    }
+
+    Err("Failed to write to primary selection".into())
+}
 
 /// Pastes text using the clipboard: saves current content, writes text, sends paste keystroke, restores clipboard.
 fn paste_via_clipboard(
@@ -42,11 +78,20 @@ fn paste_via_clipboard(
 
     write_result?;
 
+    // For Shift+Insert on Linux, we must mirror to the PRIMARY selection
+    #[cfg(target_os = "linux")]
+    if matches!(paste_method, PasteMethod::ShiftInsert) {
+        info!("Mirroring to primary selection for Shift+Insert");
+        if let Err(e) = write_clipboard_primary(text) {
+            info!("Warning: failed to write to primary selection: {}", e);
+        }
+    }
+
     std::thread::sleep(Duration::from_millis(paste_delay_ms));
 
     // Send paste key combo
     #[cfg(target_os = "linux")]
-    let key_combo_sent = try_send_key_combo_linux(paste_method)?;
+    let key_combo_sent = try_send_key_combo_linux(app_handle, paste_method)?;
 
     #[cfg(not(target_os = "linux"))]
     let key_combo_sent = false;
@@ -81,10 +126,30 @@ fn paste_via_clipboard(
 /// Attempts to send a key combination using Linux-native tools.
 /// Returns `Ok(true)` if a native tool handled it, `Ok(false)` to fall back to enigo.
 #[cfg(target_os = "linux")]
-fn try_send_key_combo_linux(paste_method: &PasteMethod) -> Result<bool, String> {
+fn try_send_key_combo_linux(app_handle: &AppHandle, paste_method: &PasteMethod) -> Result<bool, String> {
     if is_wayland() {
-        // Wayland: prefer wtype (but not on KDE), then dotool, then ydotool
-        // Note: wtype doesn't work on KDE (no zwp_virtual_keyboard_manager_v1 support)
+        // Try native fast-paste helper first (bundled binary)
+        if let Some(binary_path) = get_native_paste_binary(app_handle) {
+            let method_arg = match paste_method {
+                PasteMethod::CtrlV => "ctrl-v",
+                PasteMethod::CtrlShiftV => "ctrl-shift-v",
+                PasteMethod::ShiftInsert => "shift-insert",
+                _ => return Ok(false),
+            };
+
+            let output = Command::new(&binary_path)
+                .arg(method_arg)
+                .output()
+                .map_err(|e| format!("Failed to execute native paste helper: {}", e))?;
+
+            if output.status.success() {
+                info!("Native paste helper successfully sent {:?}", paste_method);
+                return Ok(true);
+            }
+            info!("Native paste helper failed for {:?}: {}", paste_method, String::from_utf8_lossy(&output.stderr));
+        }
+
+        // Fallback: Wayland: prefer wtype (but not on KDE), then dotool, then ydotool
         if !is_kde_wayland() && is_wtype_available() {
             info!("Using wtype for key combo");
             send_key_combo_via_wtype(paste_method)?;
